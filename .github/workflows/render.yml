@@ -1,0 +1,144 @@
+name: Render tiem keo
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: Frames per job (at most 20 jobs are used)
+        default: '90'
+permissions:
+  contents: read
+env:
+  TOTAL_FRAMES: '1005'
+  FPS: '30'
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - name: Check files
+        run: |
+          set -euo pipefail
+          for f in keo.html keo.js faces.js stickrig.js post.js render.cjs package-lock.json film/keo_words.json film/VN-Black.ttf film/Baloo.ttf film/voice_mix.m4a assets/rigs/Xbot.glb; do
+            [ -s "project/$f" ] || { echo "::error::missing project/$f"; exit 1; }
+          done
+          python3 - <<'PY'
+          import re, os, sys
+          s = open('project/keo.js').read()
+          miss = [f'{k}/{n}' for k, n in set(re.findall(r"put\(\w+, '(\w+)', '(\w+)'", s)) if not os.path.exists(f"project/assets/props/{k}/{n}.{'glb' if k == 'kenney' else 'gltf'}")]
+          sys.exit('missing props: ' + ', '.join(miss) if miss else 0)
+          PY
+      - id: p
+        name: Split frames
+        env:
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math, os
+          n = int(os.environ['TOTAL_FRAMES']); c = max(int(os.environ['CHUNK'] or 90), math.ceil(n / 20), 2)
+          print('matrix=' + json.dumps({'include': [{'i': f'{k:03d}', 'a': a, 'b': min(n, a + c)} for k, a in enumerate(range(0, n, c))]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg; }
+          google-chrome --version
+          npm ci --prefix project --no-audit --no-fund
+      - name: Render frames ${{ matrix.a }}-${{ matrix.b }}
+        env:
+          A: ${{ matrix.a }}
+          B: ${{ matrix.b }}
+          I: ${{ matrix.i }}
+        run: |
+          set -uo pipefail
+          mkdir -p chunks logs
+          M=$(( (A + B) / 2 )); [ "$M" -gt "$A" ] || M=$B
+          node project/render.cjs "$A" "$M" "chunks/c_${I}_0.mp4" > logs/0.log 2>&1 & P0=$!
+          P1=''
+          if [ "$M" -lt "$B" ]; then node project/render.cjs "$M" "$B" "chunks/c_${I}_1.mp4" > logs/1.log 2>&1 & P1=$!; fi
+          R=0
+          wait "$P0" || R=1
+          if [ -n "$P1" ]; then wait "$P1" || R=1; fi
+          for f in logs/*.log; do echo "== $f"; tail -n 25 "$f"; done
+          [ "$R" = 0 ] || { echo "::error::render failed, see the logs"; exit 1; }
+          N=0
+          for f in chunks/*.mp4; do N=$(( N + $(ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets -of default=nw=1:nk=1 "$f") )); done
+          [ "$N" = "$(( B - A ))" ] || { echo "::error::$N frames, expected $(( B - A ))"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.i }}
+          path: chunks/*.mp4
+          if-no-files-found: error
+          retention-days: 1
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q -o project.zip
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Merge
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg; }
+          frames() { ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets -of default=nw=1:nk=1 "$1"; }
+          mkdir -p final
+          find chunks -name 'c_*.mp4' | sort | sed "s#^#file '$PWD/#; s#\$#'#" > list.txt
+          cat list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy joined.mp4
+          N=$(frames joined.mp4)
+          [ "$N" = "$TOTAL_FRAMES" ] || { echo "::error::joined video has $N frames, expected $TOTAL_FRAMES"; exit 1; }
+          OUT=final/co_tap_hoa_thoi_keo.mp4
+          ffmpeg -v error -y -i joined.mp4 -i project/film/voice_mix.m4a -map 0:v -map 1:a -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p -r "$FPS" -c:a copy -movflags +faststart tmp.mp4
+          mv tmp.mp4 "$OUT"
+          if [ "$(stat -c %s "$OUT")" -gt 30000000 ]; then
+            echo "over 30 MB, encoding again in two passes"
+            ffmpeg -v error -y -i joined.mp4 -c:v libx264 -preset medium -b:v 6500k -pix_fmt yuv420p -r "$FPS" -pass 1 -an -f null /dev/null
+            ffmpeg -v error -y -i joined.mp4 -i project/film/voice_mix.m4a -map 0:v -map 1:a -c:v libx264 -preset medium -b:v 6500k -pix_fmt yuv420p -r "$FPS" -pass 2 -c:a copy -movflags +faststart tmp.mp4
+            mv tmp.mp4 "$OUT"
+          fi
+          F=$(frames "$OUT"); D=$(( F - TOTAL_FRAMES ))
+          [ "${D#-}" -le 2 ] || echo "::warning::final video has $F frames, expected $TOTAL_FRAMES"
+          ffprobe -v error -show_entries stream=codec_name,width,height,duration -of compact "$OUT"
+          ls -lh final
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video
+          path: final/*.mp4
+          if-no-files-found: warn
+      - name: Delete chunk artifacts
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name | startswith("chunk-")) | .id' | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
